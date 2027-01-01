@@ -1,449 +1,609 @@
-/* ============================================================
-   Nexus Chat — Backend
-============================================================ */
-require('dotenv').config();
+"use strict";
 
-const express = require('express');
-const http = require('http');
-const os = require('os');
-const path = require('path');
-const fs = require('fs');
-const crypto = require('crypto');
-const bcrypt = require('bcryptjs');
-const multer = require('multer');
-const { Server } = require('socket.io');
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const http = require("http");
+const express = require("express");
+const cors = require("cors");
+const multer = require("multer");
+const { Server } = require("socket.io");
 
-const PORT = process.env.PORT || 3000;
-const DATA_DIR = path.join(__dirname, 'data');
-const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
-const USERS_FILE = path.join(DATA_DIR, 'users.json');
-const MESSAGES_FILE = path.join(DATA_DIR, 'messages.json');
+const PORT = Number(process.env.PORT || 3000);
+const SECRET = process.env.NEXUS_SECRET || crypto.randomBytes(32).toString("hex");
+const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES || 5 * 1024 * 1024);
+const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const DATA_DIR = path.join(__dirname, "data");
+const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
+const DB_FILE = path.join(DATA_DIR, "db.json");
 
-function loadJSON(f, fb){ try { return JSON.parse(fs.readFileSync(f,'utf8')); } catch { return fb; } }
-function saveJSON(f, o){ fs.writeFileSync(f, JSON.stringify(o, null, 2)); }
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-let users    = loadJSON(USERS_FILE, {});
-let messages = loadJSON(MESSAGES_FILE, {});
+function loadDb() {
+  if (!fs.existsSync(DB_FILE)) {
+    return { users: {}, messages: [] };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+    return {
+      users: raw && typeof raw.users === "object" ? raw.users : {},
+      messages: Array.isArray(raw && raw.messages) ? raw.messages : []
+    };
+  } catch {
+    return { users: {}, messages: [] };
+  }
+}
 
-Object.values(users).forEach(u => {
-  if (!Array.isArray(u.contacts)) u.contacts = [];
-  if (!Array.isArray(u.blocked))  u.blocked  = [];
-  if (!u.cleared || typeof u.cleared !== 'object') u.cleared = {};
-  if (u.email == null) u.email = null;
-});
-let cleaned = false;
-['nova','aria','marcus'].forEach(n => {
-  if (users[n] && users[n].isBot){ delete users[n]; cleaned = true; }
-});
-if (cleaned) saveJSON(USERS_FILE, users);
+let db = loadDb();
+let writeQueue = Promise.resolve();
+function saveDb() {
+  const snapshot = JSON.stringify(db, null, 2);
+  writeQueue = writeQueue
+    .then(async () => {
+      const tmp = `${DB_FILE}.tmp`;
+      await fs.promises.writeFile(tmp, snapshot, "utf8");
+      await fs.promises.rename(tmp, DB_FILE);
+    })
+    .catch(() => {});
+  return writeQueue;
+}
 
-const sessions      = new Map();
-const onlineSockets = new Map();
+/* ---------------- Crypto & Auth ---------------- */
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
 
+function verifyPassword(password, stored) {
+  if (!stored || !stored.includes(":")) return false;
+  const [salt, keyHex] = stored.split(":");
+  const keyBuf = Buffer.from(keyHex, "hex");
+  const derived = crypto.scryptSync(password, salt, 64);
+  if (keyBuf.length !== derived.length) return false;
+  return crypto.timingSafeEqual(keyBuf, derived);
+}
+
+function signToken(username) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      u: username,
+      iat: Date.now(),
+      exp: Date.now() + 1000 * 60 * 60 * 24 * 7
+    })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyToken(token) {
+  if (!token || typeof token !== "string" || !token.includes(".")) return null;
+  const [payload, sig] = token.split(".");
+  const expected = crypto.createHmac("sha256", SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data.u || !data.exp || Date.now() > data.exp) return null;
+    return data.u;
+  } catch {
+    return null;
+  }
+}
+
+/* ---------------- Rate Limiter ---------------- */
+const rateBuckets = new Map();
+function rateLimit(keyPrefix, maxRequests, windowMs) {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key) || { count: 0, resetAt: now + windowMs };
+    if (now > bucket.resetAt) {
+      bucket.count = 0;
+      bucket.resetAt = now + windowMs;
+    }
+    bucket.count += 1;
+    rateBuckets.set(key, bucket);
+    if (bucket.count > maxRequests) {
+      return res.status(429).json({ error: "Too many requests. Please wait and retry." });
+    }
+    next();
+  };
+}
+
+/* ---------------- Helpers ---------------- */
+function normalizeUsername(u) {
+  return String(u || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]/g, "")
+    .slice(0, 24);
+}
+
+function isBlocked(a, b) {
+  const ua = db.users[a];
+  const ub = db.users[b];
+  if (!ua || !ub) return false;
+  return (ua.blocked || []).includes(b) || (ub.blocked || []).includes(a);
+}
+
+function euclideanDistance(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 128 || b.length !== 128) return Infinity;
+  let sum = 0;
+  for (let i = 0; i < 128; i++) {
+    const d = Number(a[i]) - Number(b[i]);
+    if (!Number.isFinite(d)) return Infinity;
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
+}
+
+function hasImageMagicBytes(filePath) {
+  const fd = fs.openSync(filePath, "r");
+  const buf = Buffer.alloc(12);
+  fs.readSync(fd, buf, 0, 12, 0);
+  fs.closeSync(fd);
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isGif = buf.slice(0, 6).toString("ascii") === "GIF87a" || buf.slice(0, 6).toString("ascii") === "GIF89a";
+  const isWebp = buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP";
+  return isPng || isJpeg || isGif || isWebp;
+}
+
+/* ---------------- Express Setup ---------------- */
 const app = express();
-const server = http.createServer(app);
-const io = new Server(server, {
-  cors: { origin: '*', methods: ['GET', 'POST'], credentials: true }
-});
+app.disable("x-powered-by");
 
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "geolocation=()");
   next();
 });
 
-app.use(express.json({ limit:'10mb' }));
-app.use(express.urlencoded({ extended:true, limit:'10mb' }));
-app.use(express.static(path.join(__dirname,'public')));
-app.use('/uploads', express.static(UPLOAD_DIR));
+const allowedOrigins =
+  CORS_ORIGIN === "*"
+    ? true
+    : CORS_ORIGIN.split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-const upload = multer({
-  storage: multer.diskStorage({
-    destination: UPLOAD_DIR,
-    filename: (_q, f, cb) => {
-      const ext = (path.extname(f.originalname) || '.jpg').toLowerCase();
-      cb(null, crypto.randomUUID() + ext);
+app.use(cors({ origin: allowedOrigins, credentials: false }));
+app.use(express.json({ limit: "256kb" }));
+
+app.use(
+  "/uploads",
+  express.static(UPLOADS_DIR, {
+    maxAge: "7d",
+    setHeaders: (res) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
     }
-  }),
-  limits: { fileSize: 25 * 1024 * 1024 },
-  fileFilter: (_q, f, cb) => f.mimetype.startsWith('image/') ? cb(null,true) : cb(new Error('Only images allowed'))
-});
+  })
+);
 
-function auth(req, res, next){
-  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i,'');
-  if (!token || !sessions.has(token)) return res.status(401).json({ error:'Unauthorized' });
-  req.username = sessions.get(token);
-  req.user = users[req.username];
+const publicHtmlPath = fs.existsSync(path.join(__dirname, "public", "index.html"))
+  ? path.join(__dirname, "public")
+  : __dirname;
+app.use(express.static(publicHtmlPath, { index: "index.html" }));
+
+function requireAuth(req, res, next) {
+  const auth = req.headers.authorization || "";
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  if (!match) return res.status(401).json({ error: "Unauthorized" });
+  const username = verifyToken(match[1].trim());
+  if (!username || !db.users[username]) return res.status(401).json({ error: "Invalid or expired session" });
+  req.username = username;
   next();
 }
-function convKey(a,b){ return [a,b].sort().join('__'); }
-function cosine(a,b){ let d=0; for (let i=0;i<a.length;i++) d+=a[i]*b[i]; return d; }
-function isEmail(s){ return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s); }
-function isBlockedBetween(a, b){
-  return (users[a].blocked || []).includes(b) ||
-         (users[b].blocked || []).includes(a);
+
+/* ---------------- Routes ---------------- */
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true, service: "nexus-chat", time: Date.now() });
+});
+
+app.get("/api/rtc-config", requireAuth, (req, res) => {
+  const iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+  if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+    iceServers.push({
+      urls: process.env.TURN_URL,
+      username: process.env.TURN_USERNAME,
+      credential: process.env.TURN_CREDENTIAL
+    });
+  }
+  res.json({ iceServers });
+});
+
+app.post("/api/auth/signup", rateLimit("signup", 12, 60_000), async (req, res) => {
+  const username = normalizeUsername(req.body && req.body.username);
+  const email = String((req.body && req.body.email) || "")
+    .trim()
+    .toLowerCase()
+    .slice(0, 120);
+  const password = String((req.body && req.body.password) || "");
+  const display =
+    String((req.body && req.body.display) || "")
+      .trim()
+      .slice(0, 40) || username;
+
+  if (username.length < 2) return res.status(400).json({ error: "Username must be at least 2 characters." });
+  if (!email || !email.includes("@")) return res.status(400).json({ error: "Valid email is required." });
+  if (password.length < 4) return res.status(400).json({ error: "Password must be at least 4 characters." });
+  if (db.users[username]) return res.status(409).json({ error: "Username is already taken." });
+  if (Object.values(db.users).some((u) => u.email === email)) {
+    return res.status(409).json({ error: "Email is already registered." });
+  }
+
+  db.users[username] = {
+    username,
+    email,
+    display,
+    avatar: display.slice(0, 2).toUpperCase(),
+    passwordHash: hashPassword(password),
+    faceDescriptor: null,
+    contacts: [],
+    blocked: [],
+    clearedPeers: {},
+    privacy: { hideOnline: false, blockStrangerCalls: false },
+    createdAt: Date.now()
+  };
+  await saveDb();
+
+  const token = signToken(username);
+  res.status(201).json({ token, username, display });
+});
+
+app.post("/api/auth/signin", rateLimit("signin", 25, 60_000), (req, res) => {
+  const identifier = String((req.body && req.body.identifier) || "")
+    .trim()
+    .toLowerCase();
+  const password = String((req.body && req.body.password) || "");
+  if (!identifier || !password) return res.status(400).json({ error: "Credentials required." });
+
+  const user = Object.values(db.users).find(
+    (u) => u.username === normalizeUsername(identifier) || u.email === identifier
+  );
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    return res.status(401).json({ error: "Invalid username/email or password." });
+  }
+
+  const token = signToken(user.username);
+  res.json({ token, username: user.username, display: user.display });
+});
+
+app.post("/api/auth/enroll-face", requireAuth, async (req, res) => {
+  const desc = req.body && req.body.descriptor;
+  if (!Array.isArray(desc) || desc.length !== 128 || !desc.every((n) => typeof n === "number" && Number.isFinite(n))) {
+    return res.status(400).json({ error: "Invalid 128-dimension face descriptor." });
+  }
+  db.users[req.username].faceDescriptor = desc;
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.post("/api/auth/face-signin", rateLimit("face", 20, 60_000), (req, res) => {
+  const desc = req.body && req.body.descriptor;
+  if (!Array.isArray(desc) || desc.length !== 128) {
+    return res.status(400).json({ error: "Invalid face descriptor." });
+  }
+  let bestUser = null;
+  let bestDist = 0.55;
+  for (const u of Object.values(db.users)) {
+    if (!u.faceDescriptor) continue;
+    const dist = euclideanDistance(desc, u.faceDescriptor);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestUser = u;
+    }
+  }
+  if (!bestUser) return res.status(401).json({ error: "No matching Face ID found." });
+  const token = signToken(bestUser.username);
+  res.json({ token, username: bestUser.username, display: bestUser.display });
+});
+
+const onlineSockets = new Map(); // username -> Set(socketId)
+
+function isUserOnline(username) {
+  const u = db.users[username];
+  if (u && u.privacy && u.privacy.hideOnline) return false;
+  const set = onlineSockets.get(username);
+  return !!(set && set.size > 0);
 }
 
-/* ============================================================
-   HEALTH CHECK
-============================================================ */
-app.get('/api/health', (req, res) => {
+app.get("/api/me", requireAuth, (req, res) => {
+  const u = db.users[req.username];
   res.json({
-    ok: true,
-    name: 'Nexus',
-    time: Date.now(),
-    users: Object.keys(users).length
+    username: u.username,
+    display: u.display,
+    avatar: u.avatar,
+    hasFace: Array.isArray(u.faceDescriptor) && u.faceDescriptor.length === 128,
+    privacy: u.privacy || { hideOnline: false, blockStrangerCalls: false }
   });
 });
 
-/* ============================================================
-   AUTH
-============================================================ */
-app.post('/api/auth/signup', async (req, res) => {
-  try {
-    const body = req.body || {};
-    const displayInput = String(body.display || '').trim();
-    const uname        = String(body.username || '').trim().toLowerCase();
-    const email        = String(body.email || '').trim().toLowerCase();
-    const password     = String(body.password || '');
-
-    if (!uname || !email || !password)
-      return res.status(400).json({ error:'Username, email and password are required' });
-
-    if (!/^[a-z0-9_]{3,16}$/.test(uname))
-      return res.status(400).json({ error:'Username must be 3–16 chars (a–z, 0–9, _)' });
-    if (!isEmail(email))
-      return res.status(400).json({ error:'Please enter a valid email address' });
-    if (password.length < 4)
-      return res.status(400).json({ error:'Password must be at least 4 characters' });
-
-    if (users[uname])
-      return res.status(409).json({ error:'Username already taken' });
-
-    const emailLower = email.toLowerCase();
-    const emailInUse = Object.values(users).some(u => u.email && u.email.toLowerCase() === emailLower);
-    if (emailInUse)
-      return res.status(409).json({ error:'Email already registered' });
-
-    const hash = await bcrypt.hash(password, 10);
-    users[uname] = {
-      username: uname,
-      display: displayInput.slice(0,40) || uname,
-      email: emailLower,
-      hash,
-      face: null,
-      contacts: [],
-      blocked: [],
-      cleared: {},
-      created: Date.now()
-    };
-    saveJSON(USERS_FILE, users);
-
-    const token = crypto.randomUUID();
-    sessions.set(token, uname);
-    res.json({ token, username: uname, display: users[uname].display });
-  } catch (e){ console.error('signup', e); res.status(500).json({ error:'Server error' }); }
+app.post("/api/privacy", requireAuth, async (req, res) => {
+  const u = db.users[req.username];
+  u.privacy = {
+    hideOnline: Boolean(req.body && req.body.hideOnline),
+    blockStrangerCalls: Boolean(req.body && req.body.blockStrangerCalls)
+  };
+  await saveDb();
+  io.emit("presence");
+  res.json({ ok: true, privacy: u.privacy });
 });
 
-app.post('/api/auth/signin', async (req, res) => {
-  try {
-    const body = req.body || {};
-    const rawId = String(body.identifier || body.username || '').trim();
-    const password = String(body.password || '');
-    if (!rawId || !password) return res.status(400).json({ error:'Missing credentials' });
-
-    let user = null;
-    if (rawId.includes('@')){
-      const email = rawId.toLowerCase();
-      user = Object.values(users).find(u => u.email && u.email.toLowerCase() === email) || null;
-    } else {
-      user = users[rawId.toLowerCase()] || null;
-    }
-
-    if (!user) return res.status(401).json({ error:'Invalid credentials' });
-    const ok = await bcrypt.compare(password, user.hash || '');
-    if (!ok) return res.status(401).json({ error:'Invalid credentials' });
-
-    const token = crypto.randomUUID();
-    sessions.set(token, user.username);
-    res.json({ token, username: user.username, display: user.display });
-  } catch (e){ console.error('signin', e); res.status(500).json({ error:'Server error' }); }
-});
-
-app.post('/api/auth/face-signin', (req, res) => {
-  try {
-    const { descriptor } = req.body || {};
-    if (!Array.isArray(descriptor) || descriptor.length !== 2304)
-      return res.status(400).json({ error:'Invalid face descriptor' });
-
-    const candidates = [];
-    for (const [uname, u] of Object.entries(users)){
-      if (!u.face) continue;
-      candidates.push({ username: uname, score: cosine(descriptor, u.face) });
-    }
-    if (!candidates.length)
-      return res.status(401).json({ error:'No accounts have Face ID yet. Sign in with your password and add Face ID from the 🧿 button.' });
-
-    candidates.sort((a,b) => b.score - a.score);
-    const best = candidates[0], second = candidates[1];
-    const THRESHOLD = 0.68, MARGIN = 0.05;
-
-    if (best.score >= THRESHOLD && (!second || (best.score - second.score) >= MARGIN)){
-      const token = crypto.randomUUID();
-      sessions.set(token, best.username);
-      return res.json({ token, username: best.username, display: users[best.username].display, confidence: best.score });
-    }
-    let msg;
-    if (best.score < THRESHOLD)
-      msg = `Face not recognised (${Math.round(Math.max(0,best.score)*100)}% — need ${Math.round(THRESHOLD*100)}%+). Try better lighting, or use your password.`;
-    else
-      msg = `Face is ambiguous. Sign in with your password and re-enroll Face ID in better lighting.`;
-    res.status(401).json({ error: msg, bestScore: best.score });
-  } catch (e){ console.error('face-signin', e); res.status(500).json({ error:'Server error' }); }
-});
-
-app.post('/api/auth/enroll-face', auth, (req, res) => {
-  try {
-    const { descriptor } = req.body || {};
-    if (!Array.isArray(descriptor) || descriptor.length !== 2304)
-      return res.status(400).json({ error:'Invalid face descriptor' });
-    users[req.username].face = descriptor;
-    saveJSON(USERS_FILE, users);
-    res.json({ ok:true });
-  } catch (e){ console.error('enroll-face', e); res.status(500).json({ error:'Server error' }); }
-});
-
-/* ============================================================
-   USER / CONTACT ROUTES
-============================================================ */
-app.get('/api/users', auth, (req, res) => {
-  const me = req.username;
-  const myContacts = new Set(users[me].contacts || []);
-  const myBlocked  = new Set(users[me].blocked  || []);
-
-  const list = Object.values(users)
-    .filter(u => u.username !== me && !u.isBot)
-    .filter(u => !myBlocked.has(u.username) && !(u.blocked || []).includes(me))
-    .filter(u => onlineSockets.has(u.username) || myContacts.has(u.username))
-    .map(u => ({
-      username: u.username,
-      display: u.display,
-      avatar: u.avatar || null,
-      online: onlineSockets.has(u.username),
-      hasFace: !!u.face,
-      isContact: myContacts.has(u.username)
-    }));
-
-  list.sort((a, b) => {
-    if (a.isContact !== b.isContact) return a.isContact ? -1 : 1;
-    return a.display.localeCompare(b.display);
+app.get("/api/export", requireAuth, (req, res) => {
+  const u = db.users[req.username];
+  const userMsgs = db.messages.filter((m) => m.from === req.username || m.to === req.username);
+  res.json({
+    exportedAt: new Date().toISOString(),
+    profile: { username: u.username, display: u.display, email: u.email, createdAt: u.createdAt },
+    contacts: u.contacts || [],
+    blocked: u.blocked || [],
+    messages: userMsgs
   });
-
-  res.json(list);
 });
 
-app.get('/api/users/all', auth, (req, res) => {
-  const me = req.username;
-  const myContacts = new Set(users[me].contacts || []);
-  const myBlocked  = new Set(users[me].blocked  || []);
+function buildUserList(viewer, includeAll) {
+  const meUser = db.users[viewer];
+  const myContacts = new Set(meUser.contacts || []);
+  const myBlocked = new Set(meUser.blocked || []);
 
-  const list = Object.values(users)
-    .filter(u => u.username !== me && !u.isBot)
-    .filter(u => !(u.blocked || []).includes(me))
-    .map(u => ({
+  return Object.values(db.users)
+    .filter((u) => u.username !== viewer)
+    .filter((u) => {
+      if ((u.blocked || []).includes(viewer)) return false;
+      if (includeAll) return true;
+      return myContacts.has(u.username) || isUserOnline(u.username);
+    })
+    .filter((u) => includeAll || !myBlocked.has(u.username))
+    .map((u) => ({
       username: u.username,
       display: u.display,
-      avatar: u.avatar || null,
-      online: onlineSockets.has(u.username),
-      hasFace: !!u.face,
+      avatar: u.avatar,
+      online: isUserOnline(u.username),
       isContact: myContacts.has(u.username),
       blockedByMe: myBlocked.has(u.username)
     }));
+}
 
-  list.sort((a, b) => a.display.localeCompare(b.display));
-  res.json(list);
+app.get("/api/users", requireAuth, (req, res) => res.json(buildUserList(req.username, false)));
+app.get("/api/users/all", requireAuth, (req, res) => res.json(buildUserList(req.username, true)));
+
+app.post("/api/contacts/add", requireAuth, async (req, res) => {
+  const target = normalizeUsername(req.body && req.body.username);
+  if (!db.users[target] || target === req.username) return res.status(404).json({ error: "User not found." });
+  const u = db.users[req.username];
+  u.contacts = Array.from(new Set([...(u.contacts || []), target]));
+  u.blocked = (u.blocked || []).filter((x) => x !== target);
+  await saveDb();
+  res.json({ ok: true });
 });
 
-app.post('/api/contacts/add', auth, (req, res) => {
-  const { username } = req.body || {};
-  const target = String(username || '').toLowerCase();
-  if (!target || !users[target] || target === req.username)
-    return res.status(400).json({ error:'Invalid user' });
-  if (isBlockedBetween(req.username, target))
-    return res.status(403).json({ error:'Cannot add — one of you has blocked the other' });
+app.post("/api/contacts/remove", requireAuth, async (req, res) => {
+  const target = normalizeUsername(req.body && req.body.username);
+  const u = db.users[req.username];
+  u.contacts = (u.contacts || []).filter((x) => x !== target);
+  await saveDb();
+  res.json({ ok: true });
+});
 
-  if (!Array.isArray(users[req.username].contacts)) users[req.username].contacts = [];
-  if (!users[req.username].contacts.includes(target)){
-    users[req.username].contacts.push(target);
-    saveJSON(USERS_FILE, users);
+app.post("/api/contacts/block", requireAuth, async (req, res) => {
+  const target = normalizeUsername(req.body && req.body.username);
+  if (!db.users[target] || target === req.username) return res.status(404).json({ error: "User not found." });
+  const u = db.users[req.username];
+  u.blocked = Array.from(new Set([...(u.blocked || []), target]));
+  u.contacts = (u.contacts || []).filter((x) => x !== target);
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.post("/api/contacts/unblock", requireAuth, async (req, res) => {
+  const target = normalizeUsername(req.body && req.body.username);
+  const u = db.users[req.username];
+  u.blocked = (u.blocked || []).filter((x) => x !== target);
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.get("/api/messages/:peer", requireAuth, (req, res) => {
+  const peer = normalizeUsername(req.params.peer);
+  if (isBlocked(req.username, peer)) return res.status(403).json({ error: "Conversation blocked." });
+  const clearedAt = (db.users[req.username].clearedPeers || {})[peer] || 0;
+  const list = db.messages.filter(
+    (m) =>
+      m.ts > clearedAt &&
+      ((m.from === req.username && m.to === peer) || (m.from === peer && m.to === req.username))
+  );
+  res.json(list.slice(-300));
+});
+
+app.post("/api/messages/:peer/clear", requireAuth, async (req, res) => {
+  const peer = normalizeUsername(req.params.peer);
+  const u = db.users[req.username];
+  u.clearedPeers = u.clearedPeers || {};
+  u.clearedPeers[peer] = Date.now();
+  await saveDb();
+  res.json({ ok: true });
+});
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname || "").toLowerCase();
+      const safeExt = [".png", ".jpg", ".jpeg", ".gif", ".webp"].includes(ext) ? ext : ".jpg";
+      cb(null, `${Date.now()}_${crypto.randomBytes(6).toString("hex")}${safeExt}`);
+    }
+  }),
+  limits: { fileSize: MAX_UPLOAD_BYTES },
+  fileFilter: (req, file, cb) => {
+    if (/^image\/(png|jpeg|jpg|gif|webp)$/i.test(file.mimetype)) return cb(null, true);
+    cb(new Error("Only PNG, JPEG, GIF, and WEBP images are allowed."));
   }
-  res.json({ ok:true });
 });
 
-app.post('/api/contacts/remove', auth, (req, res) => {
-  const { username } = req.body || {};
-  const target = String(username || '').toLowerCase();
-  if (!Array.isArray(users[req.username].contacts)) users[req.username].contacts = [];
-  users[req.username].contacts = users[req.username].contacts.filter(u => u !== target);
-  saveJSON(USERS_FILE, users);
-  res.json({ ok:true });
-});
-
-app.post('/api/contacts/block', auth, (req, res) => {
-  const { username } = req.body || {};
-  const target = String(username || '').toLowerCase();
-  if (!target || !users[target] || target === req.username)
-    return res.status(400).json({ error:'Invalid user' });
-
-  if (!Array.isArray(users[req.username].blocked)) users[req.username].blocked = [];
-  if (!users[req.username].blocked.includes(target)){
-    users[req.username].blocked.push(target);
-  }
-  if (!Array.isArray(users[req.username].contacts)) users[req.username].contacts = [];
-  users[req.username].contacts = users[req.username].contacts.filter(u => u !== target);
-
-  saveJSON(USERS_FILE, users);
-  res.json({ ok:true });
-});
-
-app.post('/api/contacts/unblock', auth, (req, res) => {
-  const { username } = req.body || {};
-  const target = String(username || '').toLowerCase();
-  if (!Array.isArray(users[req.username].blocked)) users[req.username].blocked = [];
-  users[req.username].blocked = users[req.username].blocked.filter(u => u !== target);
-  saveJSON(USERS_FILE, users);
-  res.json({ ok:true });
-});
-
-/* ============================================================
-   MESSAGES / UPLOADS
-============================================================ */
-app.get('/api/me', auth, (req, res) => {
-  res.json({
-    username: req.user.username,
-    display:  req.user.display,
-    email:    req.user.email || null,
-    avatar:   req.user.avatar || null,
-    hasFace:  !!req.user.face
+app.post("/api/upload", requireAuth, rateLimit("upload", 30, 60_000), (req, res) => {
+  upload.single("image")(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message || "Upload failed." });
+    if (!req.file) return res.status(400).json({ error: "No image uploaded." });
+    if (!hasImageMagicBytes(req.file.path)) {
+      fs.unlinkSync(req.file.path);
+      return res.status(400).json({ error: "Invalid image file signature." });
+    }
+    res.json({ url: `/uploads/${req.file.filename}` });
   });
 });
 
-app.get('/api/messages/:contact', auth, (req, res) => {
-  const contact = String(req.params.contact).toLowerCase();
-  const key = convKey(req.username, contact);
-  const clearedAt = (users[req.username].cleared || {})[key] || 0;
-  const all = messages[key] || [];
-  res.json(all.filter(m => m.ts > clearedAt));
+app.delete("/api/account", requireAuth, async (req, res) => {
+  const password = String((req.body && req.body.password) || "");
+  const u = db.users[req.username];
+  if (!verifyPassword(password, u.passwordHash)) {
+    return res.status(401).json({ error: "Password confirmation failed." });
+  }
+  const target = req.username;
+  delete db.users[target];
+  for (const other of Object.values(db.users)) {
+    other.contacts = (other.contacts || []).filter((x) => x !== target);
+    other.blocked = (other.blocked || []).filter((x) => x !== target);
+    if (other.clearedPeers) delete other.clearedPeers[target];
+  }
+  db.messages = db.messages.filter((m) => m.from !== target && m.to !== target);
+  await saveDb();
+
+  const set = onlineSockets.get(target);
+  if (set) {
+    for (const sid of set) {
+      const sock = io.sockets.sockets.get(sid);
+      if (sock) sock.disconnect(true);
+    }
+  }
+  io.emit("presence");
+  res.json({ ok: true });
 });
 
-app.post('/api/messages/:contact/clear', auth, (req, res) => {
-  const contact = String(req.params.contact).toLowerCase();
-  const key = convKey(req.username, contact);
-  if (!users[req.username].cleared) users[req.username].cleared = {};
-  users[req.username].cleared[key] = Date.now();
-  saveJSON(USERS_FILE, users);
-  res.json({ ok:true });
+/* ---------------- HTTP + Socket.IO ---------------- */
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: allowedOrigins, methods: ["GET", "POST"] },
+  maxHttpBufferSize: 1e6
 });
 
-app.post('/api/upload', auth, upload.single('image'), (req, res) => {
-  if (!req.file) return res.status(400).json({ error:'No file uploaded' });
-  res.json({ url: `/uploads/${req.file.filename}` });
-});
-
-/* ============================================================
-   SOCKET.IO
-============================================================ */
 io.use((socket, next) => {
-  const token = socket.handshake.auth && socket.handshake.auth.token;
-  if (!token || !sessions.has(token)) return next(new Error('Unauthorized'));
-  socket.username = sessions.get(token);
+  const tok = socket.handshake.auth && socket.handshake.auth.token;
+  const username = verifyToken(tok);
+  if (!username || !db.users[username]) return next(new Error("Unauthorized"));
+  socket.username = username;
   next();
 });
 
-io.on('connection', socket => {
-  const username = socket.username;
-  onlineSockets.set(username, socket.id);
-  io.emit('presence', { username, online:true });
+function emitToUser(username, event, payload) {
+  const set = onlineSockets.get(username);
+  if (!set) return false;
+  for (const sid of set) io.to(sid).emit(event, payload);
+  return set.size > 0;
+}
 
-  socket.on('message:send', payload => {
-    try {
-      const { to, text, type, imageUrl } = payload || {};
-      const target = String(to || '').toLowerCase();
-      if (!target || !users[target]) return socket.emit('error','Unknown recipient');
+io.on("connection", (socket) => {
+  const meUser = socket.username;
+  if (!onlineSockets.has(meUser)) onlineSockets.set(meUser, new Set());
+  onlineSockets.get(meUser).add(socket.id);
+  io.emit("presence");
 
-      if (isBlockedBetween(username, target)){
-        return socket.emit('error', 'Message not sent — one of you has blocked the other');
-      }
-
-      const msg = {
-        id: crypto.randomUUID(), from: username, to: target,
-        type: type === 'image' ? 'image' : 'text',
-        text: String(text || '').slice(0,4000),
-        imageUrl: imageUrl || null, ts: Date.now()
-      };
-      const key = convKey(username, target);
-      messages[key] = messages[key] || [];
-      messages[key].push(msg);
-      if (messages[key].length > 500) messages[key] = messages[key].slice(-500);
-      saveJSON(MESSAGES_FILE, messages);
-
-      socket.emit('message:sent', msg);
-      const rid = onlineSockets.get(target);
-      if (rid) io.to(rid).emit('message:new', msg);
-    } catch (e){ console.error('message:send', e); }
-  });
-
-  socket.on('typing', ({ to, typing }) => {
-    const target = String(to || '').toLowerCase();
-    if (isBlockedBetween(username, target)) return;
-    const id = onlineSockets.get(target);
-    if (id) io.to(id).emit('typing', { from: username, typing: !!typing });
-  });
-
-  socket.on('call:offer', ({ to, offer, withVideo }) => {
-    const target = String(to || '').toLowerCase();
-    if (isBlockedBetween(username, target)) return;
-    const id = onlineSockets.get(target);
-    if (id) io.to(id).emit('call:offer', { from: username, offer, withVideo: !!withVideo });
-  });
-  socket.on('call:answer', ({ to, answer }) => {
-    const id = onlineSockets.get(String(to || '').toLowerCase());
-    if (id) io.to(id).emit('call:answer', { from: username, answer });
-  });
-  socket.on('call:ice', ({ to, candidate }) => {
-    const id = onlineSockets.get(String(to || '').toLowerCase());
-    if (id) io.to(id).emit('call:ice', { from: username, candidate });
-  });
-  socket.on('call:end', ({ to }) => {
-    const id = onlineSockets.get(String(to || '').toLowerCase());
-    if (id) io.to(id).emit('call:end', { from: username });
-  });
-
-  socket.on('disconnect', () => {
-    if (onlineSockets.get(username) === socket.id){
-      onlineSockets.delete(username);
-      io.emit('presence', { username, online:false });
+  socket.on("message:send", async (data) => {
+    if (!data || typeof data !== "object") return;
+    const to = normalizeUsername(data.to);
+    if (!to || !db.users[to] || isBlocked(meUser, to)) {
+      return socket.emit("error", "Cannot send message to this user.");
     }
+    const type = data.type === "image" ? "image" : "text";
+    const text = String(data.text || "").trim().slice(0, 4000);
+    const imageUrl = type === "image" ? String(data.imageUrl || "").trim().slice(0, 300) : "";
+    if (type === "text" && !text) return;
+    if (type === "image" && !/^\/uploads\/[a-zA-Z0-9_.-]+$/.test(imageUrl)) {
+      return socket.emit("error", "Invalid image reference.");
+    }
+
+    const msg = {
+      id: crypto.randomUUID(),
+      from: meUser,
+      to,
+      type,
+      text,
+      imageUrl,
+      ts: Date.now()
+    };
+    db.messages.push(msg);
+    if (db.messages.length > 50000) db.messages = db.messages.slice(-50000);
+    await saveDb();
+
+    socket.emit("message:sent", msg);
+    emitToUser(to, "message:new", msg);
+  });
+
+  socket.on("typing", (data) => {
+    const to = normalizeUsername(data && data.to);
+    if (!to || isBlocked(meUser, to)) return;
+    emitToUser(to, "typing", { from: meUser, typing: Boolean(data && data.typing) });
+  });
+
+  socket.on("call:offer", (data) => {
+    const to = normalizeUsername(data && data.to);
+    if (!to || !db.users[to] || isBlocked(meUser, to)) {
+      return socket.emit("call:end", { from: to, reason: "offline" });
+    }
+    const targetUser = db.users[to];
+    const isContact = (targetUser.contacts || []).includes(meUser);
+    if (targetUser.privacy && targetUser.privacy.blockStrangerCalls && !isContact) {
+      return socket.emit("call:end", { from: to, reason: "busy" });
+    }
+    const delivered = emitToUser(to, "call:offer", {
+      from: meUser,
+      offer: data.offer,
+      withVideo: Boolean(data.withVideo)
+    });
+    if (!delivered) socket.emit("call:end", { from: to, reason: "offline" });
+  });
+
+  socket.on("call:answer", (data) => {
+    const to = normalizeUsername(data && data.to);
+    if (!to || isBlocked(meUser, to)) return;
+    emitToUser(to, "call:answer", { from: meUser, answer: data.answer });
+  });
+
+  socket.on("call:ice", (data) => {
+    const to = normalizeUsername(data && data.to);
+    if (!to || isBlocked(meUser, to)) return;
+    emitToUser(to, "call:ice", { from: meUser, candidate: data.candidate });
+  });
+
+  socket.on("call:decline", (data) => {
+    const to = normalizeUsername(data && data.to);
+    if (!to) return;
+    emitToUser(to, "call:end", { from: meUser, reason: "busy" });
+  });
+
+  socket.on("call:end", (data) => {
+    const to = normalizeUsername(data && data.to);
+    if (!to) return;
+    emitToUser(to, "call:end", { from: meUser, reason: "ended" });
+  });
+
+  socket.on("disconnect", () => {
+    const set = onlineSockets.get(meUser);
+    if (set) {
+      set.delete(socket.id);
+      if (set.size === 0) onlineSockets.delete(meUser);
+    }
+    emitToUser(meUser, "call:end", { from: meUser, reason: "disconnected" });
+    io.emit("presence");
   });
 });
 
-/* ============================================================
-   START
-============================================================ */
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n✅ Nexus server listening on:`);
-  console.log(`   Local:   http://localhost:${PORT}`);
-  const nets = os.networkInterfaces();
-  for (const name of Object.keys(nets)){
-    for (const net of nets[name] || []){
-      if (net.family === 'IPv4' && !net.internal){
-        console.log(`   Network: http://${net.address}:${PORT}`);
-      }
-    }
-  }
-  console.log(`\n🖥️  Admin password in Server Manager: admin123`);
+server.listen(PORT, () => {
+  console.log(`Nexus server listening on http://localhost:${PORT}`);
 });
+

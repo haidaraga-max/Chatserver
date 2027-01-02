@@ -30,6 +30,8 @@ const TURN_URLS = (process.env.TURN_URLS || "")
   .filter(Boolean);
 const TURN_USERNAME = process.env.TURN_USERNAME || "";
 const TURN_CREDENTIAL = process.env.TURN_CREDENTIAL || "";
+const TURN_SECRET = process.env.TURN_SECRET || "";
+const TURN_TTL_SECONDS = Number(process.env.TURN_TTL_SECONDS || 3600);
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_LEN = 4000;
@@ -286,15 +288,44 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, users: db.users.length, messages: db.messages.length });
 });
 
-app.get("/api/rtc-config", authMiddleware, (_req, res) => {
-  const iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+app.get("/api/rtc-config", authMiddleware, (req, res) => {
+  const iceServers = [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }
+  ];
+
+  // Optional static JSON array of RTCIceServer objects
+  if (process.env.ICE_SERVERS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(parsed) && parsed.length) {
+        return res.json({ iceServers: parsed, ttl: TURN_TTL_SECONDS });
+      }
+    } catch (err) {
+      console.error("Invalid ICE_SERVERS_JSON:", err.message);
+    }
+  }
+
+  // Dynamic HMAC shared-secret TURN credentials (coturn / compatible TURN)
+  if (TURN_URLS.length && TURN_SECRET) {
+    const exp = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
+    const username = `${exp}:${req.user.username}`;
+    const credential = crypto
+      .createHmac("sha1", TURN_SECRET)
+      .update(username)
+      .digest("base64");
+    iceServers.push({ urls: TURN_URLS, username, credential });
+    return res.json({ iceServers, ttl: TURN_TTL_SECONDS });
+  }
+
+  // Static TURN username/password fallback (existing behavior)
   if (TURN_URLS.length) {
     const turn = { urls: TURN_URLS };
     if (TURN_USERNAME) turn.username = TURN_USERNAME;
     if (TURN_CREDENTIAL) turn.credential = TURN_CREDENTIAL;
     iceServers.push(turn);
   }
-  res.json({ iceServers });
+
+  res.json({ iceServers, ttl: TURN_TTL_SECONDS });
 });
 
 app.post("/api/auth/signup", async (req, res) => {

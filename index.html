@@ -1792,6 +1792,7 @@ let contacts = [];
 let findPeopleList = [];
 let state = { contact: null, messages: [] };
 let pendingOffer = null;
+let pendingIceCandidates = [];
 let peerConnection = null;
 let localStream = null;
 let remoteStream = null;
@@ -2388,9 +2389,23 @@ $("#declineCallBtn").addEventListener("click", () => { if (pendingOffer){ socket
 $("#audioCallBtn").addEventListener("click", () => { if (!state.contact) return toast("Select a contact first", true); startCall(state.contact, false); });
 $("#videoCallBtn").addEventListener("click", () => { if (!state.contact) return toast("Select a contact first", true); startCall(state.contact, true); });
 
+async function flushPendingIce(){
+  if (!peerConnection || !peerConnection.remoteDescription) return;
+  const queue = pendingIceCandidates.splice(0);
+  for (const c of queue){
+    try { await peerConnection.addIceCandidate(c); } catch(e){}
+  }
+}
+
 async function fetchIceServers(){
-  try { const data = await api("/api/rtc-config"); return { iceServers: data.iceServers || [{ urls:"stun:stun.l.google.com:19302" }] }; }
-  catch(e){ return { iceServers: [{ urls:"stun:stun.l.google.com:19302" }] }; }
+  const fallback = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] };
+  try {
+    const data = await api("/api/rtc-config");
+    if (Array.isArray(data.iceServers) && data.iceServers.length) return { iceServers: data.iceServers };
+    return fallback;
+  } catch(e){
+    return fallback;
+  }
 }
 
 function showCallOverlay(peer, stateText, withVideo){
@@ -2424,6 +2439,8 @@ async function startCall(peer, withVideo){
     localStream.getTracks().forEach(t => peerConnection.addTrack(t, localStream));
     peerConnection.ontrack = (e) => { remoteStream = e.streams[0]; showRemoteVideo(remoteStream); };
     peerConnection.onicecandidate = (e) => { if (e.candidate && socket) socket.emit("call:ice", { to: peer, candidate: e.candidate }); };
+    peerConnection.onicecandidateerror = (e) => console.warn("[RTC] ICE error:", e.url, e.errorCode, e.errorText);
+    peerConnection.oniceconnectionstatechange = () => console.log("[RTC] ICE state:", peerConnection.iceConnectionState);
     peerConnection.onconnectionstatechange = () => {
       if (!peerConnection) return;
       if (peerConnection.connectionState === "connected") startCallClock();
@@ -2447,10 +2464,13 @@ async function acceptCall(){
     localStream.getTracks().forEach(t => peerConnection.addTrack(t, localStream));
     peerConnection.ontrack = (e) => { remoteStream = e.streams[0]; showRemoteVideo(remoteStream); };
     peerConnection.onicecandidate = (e) => { if (e.candidate && socket) socket.emit("call:ice", { to: data.from, candidate: e.candidate }); };
+    peerConnection.onicecandidateerror = (e) => console.warn("[RTC] ICE error:", e.url, e.errorCode, e.errorText);
+    peerConnection.oniceconnectionstatechange = () => console.log("[RTC] ICE state:", peerConnection.iceConnectionState);
     peerConnection.onconnectionstatechange = () => {
       if (peerConnection && peerConnection.connectionState === "connected") startCallClock();
     };
     await peerConnection.setRemoteDescription(data.offer);
+    await flushPendingIce();
     const answer = await peerConnection.createAnswer();
     await peerConnection.setLocalDescription(answer);
     socket.emit("call:answer", { to: data.from, answer });
@@ -2459,10 +2479,17 @@ async function acceptCall(){
 
 async function handleCallAnswer(data){
   if (!peerConnection || !currentCall) return;
-  try { await peerConnection.setRemoteDescription(data.answer); startCallClock(); }
+  try { await peerConnection.setRemoteDescription(data.answer); await flushPendingIce(); startCallClock(); }
   catch(e){ toast("Connection failed", true); endCall(); }
 }
-async function handleCallIce(data){ if (peerConnection) try { await peerConnection.addIceCandidate(data.candidate); } catch(e){} }
+async function handleCallIce(data){
+  if (!data || !data.candidate) return;
+  if (!peerConnection || !peerConnection.remoteDescription){
+    pendingIceCandidates.push(data.candidate);
+    return;
+  }
+  try { await peerConnection.addIceCandidate(data.candidate); } catch(e){}
+}
 function handleCallEnd(data){
   if (!currentCall || data.from !== currentCall.peer) return;
   const map = { busy:"User is busy", offline:"User is offline", "no-answer":"No answer", "no-offer":"Call setup failed", disconnected:"User disconnected" };
@@ -2481,7 +2508,7 @@ function cleanupCall(){
   clearInterval(callTimer); callTimer = null;
   if (peerConnection){ try { peerConnection.close(); } catch(e){} peerConnection = null; }
   if (localStream){ localStream.getTracks().forEach(t => t.stop()); localStream = null; }
-  remoteStream = null; currentCall = null; pendingOffer = null;
+  remoteStream = null; currentCall = null; pendingOffer = null; pendingIceCandidates = [];
   const lv = $("#localVideo"), rv = $("#remoteVideo");
   if (lv) lv.srcObject = null; if (rv) rv.srcObject = null;
   $("#callOverlay").classList.add("hidden"); hideIncomingModal();

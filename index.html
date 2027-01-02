@@ -907,11 +907,23 @@ select.setting-input{cursor:pointer}
         </div>
         <div class="setting-box">
           <div class="setting-title">Data &amp; Portability</div>
-          <div class="setting-desc">Export your profile and messages from the server, or wipe local browser storage.</div>
+          <div class="setting-desc">Export your profile, or push/restore a full server DB backup after a Render restart.</div>
+          <input id="backupKeyInput" type="password" class="setting-input" placeholder="Backup key (BACKUP_KEY or NEXUS_SECRET)">
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
-            <button type="button" class="btn ghost" id="exportDataBtn" style="flex:1;min-width:150px;">Export Data (JSON)</button>
-            <button type="button" class="btn ghost" id="wipeLocalBtn" style="flex:1;min-width:150px;color:var(--danger);">Wipe Local Cache</button>
+            <button type="button" class="btn ghost" id="exportDataBtn" style="flex:1;min-width:140px;">Export My Data</button>
+            <button type="button" class="btn ghost" id="exportDbBtn" style="flex:1;min-width:140px;">Export DB Backup</button>
           </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <select id="importDbMode" class="setting-input" style="max-width:145px;padding:10px;">
+              <option value="merge">Merge DB</option>
+              <option value="replace">Replace DB</option>
+            </select>
+            <label class="btn primary upload-btn" style="flex:1;min-width:170px;">
+              Push DB Backup (JSON)
+              <input type="file" id="importDbFile" accept="application/json,.json" hidden>
+            </label>
+          </div>
+          <button type="button" class="btn ghost" id="wipeLocalBtn" style="color:var(--danger);">Wipe Local Cache</button>
         </div>
       </div>
 
@@ -1571,7 +1583,10 @@ function setSettingsTab(tab){
   $$(".settings-panel").forEach(p => p.classList.toggle("hidden", p.id !== "stab-" + tab));
   if (tab === "server") openServerTabInSettings();
   else dockServerCardInSettings(false);
-  if (tab === "privacy") $("#exportDataBtn").disabled = !me;
+  if (tab === "privacy"){
+    $("#exportDataBtn").disabled = !me;
+    $("#exportDbBtn").disabled = !me;
+  }
   if (tab === "account"){
     $("#deleteAccountHint").textContent = "";
     $("#deleteAccountPass").value = "";
@@ -1677,6 +1692,51 @@ $("#exportDataBtn").addEventListener("click", async () => {
     URL.revokeObjectURL(url);
     toast("Data exported", true);
   } catch(err){ toast("Export failed: " + escapeHtml(err.message || "error"), true); }
+});
+
+function getBackupHeaders(){
+  const key = ($("#backupKeyInput").value || "").trim();
+  if (!key) throw new Error("Enter the backup key first.");
+  return { "x-backup-key": key };
+}
+
+$("#exportDbBtn").addEventListener("click", async () => {
+  if (!me) return;
+  try {
+    const snap = await api("/api/backup/export", { headers: getBackupHeaders() });
+    const blob = new Blob([JSON.stringify(snap, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `nexus-db-backup-${new Date().toISOString().slice(0,10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast("DB backup exported", true);
+  } catch (err) {
+    toast("Backup export failed: " + escapeHtml(err.message || "error"), true);
+  }
+});
+
+$("#importDbFile").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!file || !me) return;
+  try {
+    const headers = getBackupHeaders();
+    const mode = $("#importDbMode").value === "replace" ? "replace" : "merge";
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const res = await api("/api/backup/import", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ mode, users: parsed.users, messages: parsed.messages })
+    });
+    await loadContacts();
+    if (state.contact) await loadMessages(state.contact);
+    toast(`DB ${mode}d: ${res.users} users, ${res.messages} messages`, true);
+  } catch (err) {
+    toast("Push failed: " + escapeHtml(err.message || "invalid JSON"), true);
+  }
 });
 
 $("#wipeLocalBtn").addEventListener("click", () => {
@@ -2485,4 +2545,3 @@ if (document.readyState === "loading") document.addEventListener("DOMContentLoad
 </script>
 </body>
 </html>
-
